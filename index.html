@@ -501,7 +501,7 @@
     </ul>
     <h3>3. 完全离线 / 局域网本地部署（可选）</h3>
     <ol>
-      <li>下载 <code>transformers.min.js</code>（版本 4.3.2）放到 <code>./vendor/</code> 目录；如需 WASM 后端，还需从 <code>onnxruntime-web@1.31.0-dev.20260914-8d85527a0/dist/</code> 下载 <code>ort-wasm-simd-threaded.asyncify.mjs</code> 与 <code>ort-wasm-simd-threaded.asyncify.wasm</code> 放到 <code>./vendor/</code>。</li>
+      <li>下载 <code>transformers.min.js</code>（版本 4.3.2）放到 <code>./vendor/</code> 目录；如需 WASM 后端，还需从 <code>onnxruntime-web@1.31.0-dev.20260914-8d85527a0/dist/</code> 下载普通构建 <code>ort-wasm-simd-threaded.mjs</code> 与 <code>ort-wasm-simd-threaded.wasm</code>（不要用 asyncify 构建，缺少量化算子内核）放到 <code>./vendor/</code>。</li>
       <li>把模型仓库文件（如魔搭 <code>onnx-community/Qwen3-0.6B-ONNX</code> 下的 <code>config.json</code>、<code>tokenizer.json</code>、<code>onnx/model_q4f16.onnx</code> 等）放到 <code>./models/onnx-community/Qwen3-0.6B-ONNX/</code>。</li>
       <li>把运行时地址改为 <code>./vendor/transformers.min.js</code>，勾选「本地离线模式」，然后用本地 HTTP 服务打开：<code>python -m http.server 8080</code> → <code>http://localhost:8080</code>。</li>
     </ol>
@@ -689,16 +689,16 @@ function configureEnv(source) {
   if ($('localMode').checked) rt.env.localModelPath = './models/';
   // v4 的 WASM 二进制来自 onnxruntime-web 包，而非 transformers 包的 dist/
   const ORT_WEB_VER = '1.31.0-dev.20260914-8d85527a0';
+  const ortVer = rt.env.backends?.onnx?.versions?.web || ORT_WEB_VER;
   const ortDist = /^https?:\/\//.test(runtimeUrl)
-    ? `https://fastly.jsdelivr.net/npm/onnxruntime-web@${ORT_WEB_VER}/dist/`
+    ? `https://fastly.jsdelivr.net/npm/onnxruntime-web@${ortVer}/dist/`
     : './vendor/';
   if (rt.env.backends?.onnx?.wasm) {
-    const ua = navigator.userAgent || '';
-    const oldSafari = /Safari/.test(ua) && !/Chrome|Chromium|Android|Edg/.test(ua) && !hasWebGPU;
-    const suffix = oldSafari ? '' : '.asyncify';
+    // 必须使用普通构建（非 asyncify）：asyncify 构建缺少 GatherBlockQuantized 的 CPU kernel，
+    // 否则无 WebGPU 的浏览器加载量化模型会报 ERROR_CODE: 9
     rt.env.backends.onnx.wasm.wasmPaths = {
-      mjs: ortDist + `ort-wasm-simd-threaded${suffix}.mjs`,
-      wasm: ortDist + `ort-wasm-simd-threaded${suffix}.wasm`
+      mjs: ortDist + 'ort-wasm-simd-threaded.mjs',
+      wasm: ortDist + 'ort-wasm-simd-threaded.wasm'
     };
   }
 }
@@ -777,7 +777,7 @@ async function loadModel() {
     $('sendBtn').disabled = false;
     $('unloadBtn').style.display = '';
     $('loadBtn').textContent = '🔄 重新加载模型';
-    toast(type === 'vlm' ? '多模态模型已就绪，可发送文字或图片' : '模型加载完成，可以开始对话了');
+    toast(type === 'vlm' ? `多模态模型已就绪（${backend.toUpperCase()} / ${dtypeLabel}）` : `模型已就绪（${backend.toUpperCase()} / ${dtypeLabel}），可以开始对话了`);
   } catch (err) {
     console.error(err);
     setStatus('加载失败', 'error');
