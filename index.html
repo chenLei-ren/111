@@ -357,6 +357,12 @@
         <label>系统提示词</label>
         <textarea id="systemPrompt" placeholder="你是一个 helpful 的中文助手。">你是一个专业、友好的中文助手，回答简洁清晰。</textarea>
       </div>
+      <div class="field" id="thinkingField">
+        <label style="cursor:pointer;align-items:center;gap:8px;">
+          <input type="checkbox" id="thinkingToggle" /> 深度思考（Thinking）
+        </label>
+        <div class="hint" id="thinkingHint">仅 Qwen3-0.6B / Qwen3.5-0.8B 支持；开启后先推理再作答，建议把最大生成长度调至 1024 以上。</div>
+      </div>
       <div class="field">
         <label>创造力 (Temperature) <span id="tempVal">0.7</span></label>
         <input type="range" id="temperature" min="0" max="1.5" step="0.1" value="0.7" />
@@ -495,7 +501,8 @@
     </ol>
     <h3>2. 使用要求</h3>
     <ul>
-      <li>推荐使用 Chrome / Edge 113+（支持 WebGPU，推理更快）；其他浏览器会自动回退到 WASM。</li>
+      <li>推荐使用 Chrome / Edge 113+（支持 WebGPU，推理更快）；其他浏览器会自动回退到 WASM。模型加载与生成全部在 Web Worker 后台线程执行，发送消息不会卡住页面。</li>
+      <li>选择魔搭 Qwen3-0.6B 或 Qwen3.5-0.8B 时，可在左侧开启「深度思考」，思考过程会以可折叠块展示。</li>
       <li>GitHub Pages 自带 HTTPS，满足 WebGPU 与浏览器缓存要求。</li>
       <li>首次打开需从国内镜像（魔搭 <code>modelscope.cn</code> / <code>hf-mirror.com</code>）下载模型权重（约 118 MB–1.58 GB）；WebGPU 自动选 q4f16，WASM 自动选 q8（兼容 CPU），下载完成后浏览器会自动缓存。</li>
     </ul>
@@ -511,12 +518,151 @@
 
 <div class="toast" id="toast"></div>
 
+<!-- Web Worker 源码：推理在后台线程执行，避免阻塞页面 UI -->
+<script type="text/plain" id="workerSource">
+const DEFAULT_RUNTIME = 'https://fastly.jsdelivr.net/npm/@huggingface/transformers@4.3.2/dist/transformers.min.js';
+let rt = null, model = null, tokenizer = null, processor = null;
+let engineType = 'llm', stoppingCriteria = null, interruptedFlag = false;
+
+function configureEnv(cfg) {
+  const isMS = cfg.source === 'modelscope';
+  const host = (isMS ? cfg.mirrorMS : cfg.mirrorHF).replace(/\/?$/, '/');
+  rt.env.useBrowserCache = true;
+  rt.env.allowLocalModels = !!cfg.localMode;
+  rt.env.remoteHost = host;
+  rt.env.remotePathTemplate = isMS ? '{model}/resolve/master/' : '{model}/resolve/{revision}/';
+  if (cfg.localMode) {
+    rt.env.localModelPath = new URL(cfg.localModelPath || './models/', self.location.origin).href;
+  }
+  const ortVer = rt.env.backends?.onnx?.versions?.web || cfg.ortVer;
+  const ortDist = /^https?:\/\//.test(cfg.runtimeUrl)
+    ? `https://fastly.jsdelivr.net/npm/onnxruntime-web@${ortVer}/dist/`
+    : './vendor/';
+  if (rt.env.backends?.onnx?.wasm) {
+    // 普通构建（非 asyncify）才包含 GatherBlockQuantized 的 CPU kernel
+    rt.env.backends.onnx.wasm.wasmPaths = {
+      mjs: ortDist + 'ort-wasm-simd-threaded.mjs',
+      wasm: ortDist + 'ort-wasm-simd-threaded.wasm'
+    };
+  }
+}
+
+self.onmessage = async (e) => {
+  const m = e.data;
+  try {
+    if (m.type === 'load') await doLoad(m);
+    else if (m.type === 'generate') await doGenerate(m);
+    else if (m.type === 'stop') {
+      interruptedFlag = true;
+      stoppingCriteria?.interrupt();
+    } else if (m.type === 'unload') await doUnload();
+  } catch (err) {
+    if (m.type === 'generate' && interruptedFlag) {
+      self.postMessage({ type: 'done', text: '', interrupted: true });
+    } else {
+      self.postMessage({ type: 'error', phase: m.type, message: err?.message || String(err) });
+    }
+  }
+};
+
+async function doLoad(cfg) {
+  if (model) { try { await model.dispose?.(); } catch (_) {} model = null; }
+  tokenizer = null; processor = null; engineType = 'llm';
+  const runtimeUrl = cfg.runtimeUrl || DEFAULT_RUNTIME;
+  if (!rt) rt = await import(/* @vite-ignore */ runtimeUrl);
+  configureEnv({ ...cfg, runtimeUrl });
+  const files = new Map();
+  const progress_callback = (p) => {
+    if (p.status === 'progress' && p.total) {
+      files.set(p.file, { loaded: p.loaded, total: p.total });
+      let loaded = 0, total = 0;
+      for (const f of files.values()) { loaded += f.loaded; total += f.total; }
+      self.postMessage({
+        type: 'progress',
+        pct: total ? Math.min(100, Math.round(loaded / total * 100)) : 0,
+        file: p.file || '', count: files.size, label: '下载模型权重'
+      });
+    } else if (p.status === 'initiate') {
+      self.postMessage({ type: 'progress', label: '开始下载', file: p.file || '' });
+    } else if (p.status === 'ready') {
+      self.postMessage({ type: 'progress', label: '初始化推理引擎…', file: '' });
+    } else if (p.status === 'done') {
+      self.postMessage({ type: 'progress', label: '文件就绪', file: '✓ ' + (p.file || '') });
+    }
+  };
+  const { AutoTokenizer, AutoModelForCausalLM, AutoProcessor, Qwen3_5ForConditionalGeneration } = rt;
+  if (cfg.engineType === 'vlm') {
+    processor = await AutoProcessor.from_pretrained(cfg.modelId, { progress_callback });
+    model = await Qwen3_5ForConditionalGeneration.from_pretrained(cfg.modelId, {
+      dtype: cfg.vlmDtype, device: cfg.backend, progress_callback
+    });
+    engineType = 'vlm';
+    tokenizer = processor.tokenizer;
+  } else {
+    tokenizer = await AutoTokenizer.from_pretrained(cfg.modelId, { progress_callback });
+    model = await AutoModelForCausalLM.from_pretrained(cfg.modelId, {
+      dtype: cfg.dtype, device: cfg.backend, progress_callback
+    });
+    engineType = 'llm';
+  }
+  self.postMessage({ type: 'ready', backend: cfg.backend, dtype: cfg.dtypeLabel });
+}
+
+async function doGenerate(m) {
+  if (!model) throw new Error('模型尚未加载');
+  interruptedFlag = false;
+  stoppingCriteria = new rt.InterruptableStoppingCriteria();
+  let full = '';
+  const streamer = new rt.TextStreamer(tokenizer, {
+    skip_prompt: true, skip_special_tokens: true,
+    callback_function: (chunk) => {
+      full += chunk;
+      self.postMessage({ type: 'chunk', text: chunk });
+    }
+  });
+  const tplOpts = { tokenize: false, add_generation_prompt: true };
+  if (m.supportsThinking) tplOpts.enable_thinking = !!m.enableThinking;
+  const activeTokenizer = engineType === 'vlm' ? processor : tokenizer;
+  const prompt = activeTokenizer.apply_chat_template(m.messages, tplOpts);
+  let image = null;
+  if (m.imageBuffer) {
+    const blob = new Blob([m.imageBuffer], { type: m.imageType || 'image/png' });
+    image = await rt.RawImage.fromBlob(blob);
+  }
+  const inputs = engineType === 'vlm'
+    ? (image ? await processor(prompt, image) : await processor(prompt))
+    : tokenizer(prompt, { add_special_tokens: false });
+  const outputs = await model.generate({
+    ...inputs,
+    max_new_tokens: m.max_new_tokens,
+    do_sample: m.do_sample,
+    temperature: m.temperature,
+    top_p: m.top_p,
+    repetition_penalty: m.repetition_penalty,
+    streamer,
+    stopping_criteria: [stoppingCriteria]
+  });
+  const decoded = activeTokenizer.batch_decode(
+    outputs.slice(null, [inputs.input_ids.dims.at(-1), null]),
+    { skip_special_tokens: true }
+  );
+  stoppingCriteria = null;
+  self.postMessage({ type: 'done', text: decoded[0] || full, interrupted: interruptedFlag });
+}
+
+async function doUnload() {
+  if (model) { try { await model.dispose?.(); } catch (_) {} }
+  model = null; tokenizer = null; processor = null; engineType = 'llm';
+  self.postMessage({ type: 'unloaded' });
+}
+</script>
+
 <script type="module">
 const MODELS = [
   {
     id: 'onnx-community/Qwen2.5-0.5B-Instruct',
     name: 'Qwen2.5-0.5B-Instruct',
-    source: 'hfmirror', type: 'llm',
+    source: 'hfmirror', type: 'llm', thinking: false,
     sizeWebGPU: '483 MB', sizeWasm: '512 MB',
     lang: '中文优秀', tag: '推荐',
     desc: '通义千问 0.5B，中文对话流畅，速度与质量平衡，适合大多数设备。'
@@ -524,7 +670,7 @@ const MODELS = [
   {
     id: 'onnx-community/Qwen3-0.6B-ONNX',
     name: 'Qwen3-0.6B-ONNX',
-    source: 'modelscope', type: 'llm',
+    source: 'modelscope', type: 'llm', thinking: true,
     sizeWebGPU: '570 MB', sizeWasm: '618 MB',
     lang: '中文优秀', tag: '魔搭',
     desc: '魔搭上的千问 3 代 0.6B ONNX，支持思考模式（&lt;think&gt; 标签可折叠查看）。'
@@ -532,15 +678,15 @@ const MODELS = [
   {
     id: 'onnx-community/Qwen3.5-0.8B-ONNX',
     name: 'Qwen3.5-0.8B-ONNX',
-    source: 'modelscope', type: 'vlm',
+    source: 'modelscope', type: 'vlm', thinking: true,
     sizeWebGPU: '645 MB', sizeWasm: '1.29 GB',
     lang: '中文优秀 · 可看图', tag: '魔搭 · 多模态',
     desc: '魔搭上的千问 3.5 代 0.8B 多模态模型，支持文字对话与图片理解，建议使用 WebGPU。'
   },
   {
-    id: 'onnx-community/SmolLM2-135M-Instruct',
+    id: 'HuggingFaceTB/SmolLM2-135M-Instruct',
     name: 'SmolLM2-135M-Instruct',
-    source: 'hfmirror', type: 'llm',
+    source: 'hfmirror', type: 'llm', thinking: false,
     sizeWebGPU: '118 MB', sizeWasm: '137 MB',
     lang: '英文为主', tag: '极速',
     desc: '超轻量模型，下载最快、响应迅速，适合低配设备与快速体验（中文能力有限）。'
@@ -548,7 +694,7 @@ const MODELS = [
   {
     id: 'onnx-community/Qwen2.5-1.5B-Instruct',
     name: 'Qwen2.5-1.5B-Instruct',
-    source: 'hfmirror', type: 'llm',
+    source: 'hfmirror', type: 'llm', thinking: false,
     sizeWebGPU: '1.22 GB', sizeWasm: '1.58 GB',
     lang: '中文更强', tag: '高质量',
     desc: '更强的中文理解与生成能力，建议 WebGPU + 4GB 以上显存/内存。'
@@ -556,16 +702,10 @@ const MODELS = [
 ];
 
 const $ = (id) => document.getElementById(id);
-let rt = null;                 // transformers.js module
-let generator = null;          // current pipeline / model
-let processor = null;          // AutoProcessor for VLM
-let engineType = 'llm';        // 'llm' | 'vlm'
 let loadedModelId = null;
-let pendingImage = null;       // { raw, url }
+let pendingImage = null;       // { buffer, url, type }
 let selectedIndex = 0;
 let busy = false;
-let stoppingCriteria = null;
-let interrupted = false;
 let history = [];              // {role, content}
 let hasWebGPU = false;
 
@@ -636,6 +776,7 @@ function renderModels() {
       $('customModel').value = '';
       renderModels();
       updateWelcomeBtn();
+      updateThinkingUI();
     };
   });
 }
@@ -674,135 +815,131 @@ function showProgress(show) {
   }
 }
 
-/* ---------- Runtime & model loading ---------- */
+/* ---------- Web Worker：推理在后台线程，不阻塞界面 ---------- */
 const DEFAULT_RUNTIME = 'https://fastly.jsdelivr.net/npm/@huggingface/transformers@4.3.2/dist/transformers.min.js';
-function configureEnv(source) {
-  const runtimeUrl = $('runtimeUrl').value.trim() || DEFAULT_RUNTIME;
-  const isMS = source === 'modelscope';
-  const host = ((isMS ? $('mirrorMS').value.trim() : $('mirrorHF').value.trim())
-    || (isMS ? 'https://modelscope.cn' : 'https://hf-mirror.com')).replace(/\/?$/, '/');
-  rt.env.useBrowserCache = true;
-  rt.env.allowLocalModels = $('localMode').checked;
-  rt.env.remoteHost = host;
-  // 魔搭使用 master 分支；HF 镜像使用 main 分支
-  rt.env.remotePathTemplate = isMS ? '{model}/resolve/master/' : '{model}/resolve/{revision}/';
-  if ($('localMode').checked) rt.env.localModelPath = './models/';
-  // v4 的 WASM 二进制来自 onnxruntime-web 包，而非 transformers 包的 dist/
-  const ORT_WEB_VER = '1.31.0-dev.20260914-8d85527a0';
-  const ortVer = rt.env.backends?.onnx?.versions?.web || ORT_WEB_VER;
-  const ortDist = /^https?:\/\//.test(runtimeUrl)
-    ? `https://fastly.jsdelivr.net/npm/onnxruntime-web@${ortVer}/dist/`
-    : './vendor/';
-  if (rt.env.backends?.onnx?.wasm) {
-    // 必须使用普通构建（非 asyncify）：asyncify 构建缺少 GatherBlockQuantized 的 CPU kernel，
-    // 否则无 WebGPU 的浏览器加载量化模型会报 ERROR_CODE: 9
-    rt.env.backends.onnx.wasm.wasmPaths = {
-      mjs: ortDist + 'ort-wasm-simd-threaded.mjs',
-      wasm: ortDist + 'ort-wasm-simd-threaded.wasm'
-    };
-  }
+const ORT_WEB_VER = '1.31.0-dev.20260914-8d85527a0';
+let worker = null;
+let pendingBubble = null, pendingCursor = null, pendingText = '';
+
+function getWorker() {
+  if (worker) return worker;
+  const blob = new Blob([$('workerSource').textContent], { type: 'text/javascript' });
+  worker = new Worker(URL.createObjectURL(blob), { type: 'module' });
+  worker.onmessage = onWorkerMessage;
+  worker.onerror = (e) => {
+    console.error('Worker error:', e);
+    setStatus('后台线程出错', 'error');
+    toast('后台线程出错：' + (e.message || '未知错误'));
+  };
+  return worker;
 }
-async function initRuntime(source) {
-  const runtimeUrl = $('runtimeUrl').value.trim() || DEFAULT_RUNTIME;
-  if (rt) { configureEnv(source); return rt; }
-  setStatus('正在加载运行时…', 'busy');
-  rt = await import(/* @vite-ignore */ runtimeUrl);
-  configureEnv(source);
-  return rt;
+function onWorkerMessage(e) {
+  const m = e.data;
+  if (m.type === 'progress') {
+    if (typeof m.pct === 'number') {
+      $('progressFill').style.width = m.pct + '%';
+      $('progressPct').textContent = m.pct + '%';
+      $('progressLabel').textContent = `${m.label || '下载模型权重'} · ${m.count || 0} 个文件`;
+    } else if (m.label) {
+      $('progressLabel').textContent = m.label;
+    }
+    if (m.file !== undefined) $('progressFile').textContent = m.file;
+  } else if (m.type === 'ready') {
+    loadedModelId = effectiveModel();
+    $('welcome').style.display = 'none';
+    setStatus(`已就绪 · ${m.backend.toUpperCase()}`, 'ready');
+    const srcLabel = effectiveSource() === 'modelscope' ? '魔搭' : 'HF 镜像';
+    const cfg = loadConfig();
+    $('footerInfo').textContent = `${loadedModelId} · ${srcLabel} · ${m.backend.toUpperCase()} / ${m.dtype} · 后台线程`;
+    $('input').disabled = false;
+    $('sendBtn').disabled = false;
+    $('imageBtn').disabled = cfg.engineType !== 'vlm';
+    $('unloadBtn').style.display = '';
+    $('loadBtn').textContent = '🔄 重新加载模型';
+    toast(`${cfg.engineType === 'vlm' ? '多模态模型' : '模型'}已就绪（${m.backend.toUpperCase()} / ${m.dtype}）`);
+    busy = false;
+    $('loadBtn').disabled = false;
+  } else if (m.type === 'chunk') {
+    if (!pendingBubble) return;
+    pendingText += m.text;
+    pendingCursor?.remove();
+    pendingBubble.textContent = pendingText;
+    pendingBubble.appendChild(pendingCursor);
+    scrollBottom();
+  } else if (m.type === 'done') {
+    finishGeneration(m.text, m.interrupted);
+  } else if (m.type === 'error') {
+    if (m.phase === 'load') {
+      setStatus('加载失败', 'error');
+      toast('加载失败：' + m.message);
+      $('progressLabel').textContent = '加载失败：' + m.message;
+      setTimeout(() => showProgress(false), 4000);
+      busy = false;
+      $('loadBtn').disabled = false;
+    } else if (m.phase === 'generate') {
+      finishGeneration('⚠️ 生成出错：' + m.message, false, true);
+      toast('生成出错：' + m.message);
+    }
+  } else if (m.type === 'unloaded') {
+    setStatus('未加载模型');
+    $('footerInfo').textContent = '请先加载模型';
+    toast('模型已卸载');
+  }
 }
 
-async function loadModel() {
-  if (busy) return;
-  busy = true;
+function supportsThinking() {
+  return !$('customModel').value.trim() && !!MODELS[selectedIndex].thinking;
+}
+function updateThinkingUI() {
+  const ok = supportsThinking();
+  $('thinkingToggle').disabled = !ok;
+  $('thinkingHint').textContent = ok
+    ? '开启后模型先推理再作答（思考过程可折叠查看），建议最大生成长度 ≥ 1024。'
+    : '当前模型不支持思考模式；选魔搭 Qwen3-0.6B 或 Qwen3.5-0.8B 可启用。';
+  if (!ok) $('thinkingToggle').checked = false;
+}
+
+function loadConfig() {
   const modelId = effectiveModel();
   const source = effectiveSource();
-  const type = effectiveType();
+  const engineType = effectiveType();
   const backend = effectiveBackend();
   const dtype = effectiveDtype();
-  if (generator) {
-    try { await generator.dispose?.(); } catch (e) {}
-    generator = null; processor = null; loadedModelId = null;
-  }
+  const vlmDtype = backend === 'webgpu' && dtype === 'q4f16'
+    ? { embed_tokens: 'q4', vision_encoder: 'q4', decoder_model_merged: 'q4f16' }
+    : { embed_tokens: dtype, vision_encoder: dtype, decoder_model_merged: dtype };
+  const dtypeLabel = engineType === 'vlm' && backend === 'webgpu' && dtype === 'q4f16' ? 'q4 + q4f16' : dtype;
+  return {
+    modelId, source, engineType, backend, dtype, vlmDtype, dtypeLabel,
+    runtimeUrl: $('runtimeUrl').value.trim() || DEFAULT_RUNTIME,
+    mirrorHF: $('mirrorHF').value.trim() || 'https://hf-mirror.com',
+    mirrorMS: $('mirrorMS').value.trim() || 'https://modelscope.cn',
+    localMode: $('localMode').checked,
+    localModelPath: './models/',
+    ortVer: ORT_WEB_VER
+  };
+}
+function loadModel() {
+  if (busy) return;
+  busy = true;
+  const cfg = loadConfig();
   $('loadBtn').disabled = true;
   $('sendBtn').disabled = true;
   $('input').disabled = true;
   $('imageBtn').disabled = true;
   showProgress(true);
-  $('progressLabel').textContent = `加载 ${modelId} · ${source === 'modelscope' ? '魔搭' : 'HF 镜像'} · ${backend} / ${dtype}`;
+  $('progressLabel').textContent = `加载 ${cfg.modelId} · ${cfg.source === 'modelscope' ? '魔搭' : 'HF 镜像'} · ${cfg.backend} / ${cfg.dtypeLabel}`;
   setStatus('模型加载中…', 'busy');
-
-  try {
-    const { pipeline, AutoProcessor, Qwen3_5ForConditionalGeneration } = await initRuntime(source);
-    const files = new Map();
-    const progress_callback = (p) => {
-      if (p.status === 'progress' && p.total) {
-        files.set(p.file, { loaded: p.loaded, total: p.total });
-        let loaded = 0, total = 0;
-        for (const f of files.values()) { loaded += f.loaded; total += f.total; }
-        const pct = total ? Math.min(100, Math.round(loaded / total * 100)) : 0;
-        $('progressFill').style.width = pct + '%';
-        $('progressPct').textContent = pct + '%';
-        $('progressLabel').textContent = `下载模型权重 · ${files.size} 个文件`;
-        $('progressFile').textContent = p.file || '';
-      } else if (p.status === 'done') {
-        $('progressFile').textContent = '✓ ' + (p.file || '');
-      } else if (p.status === 'initiate') {
-        $('progressFile').textContent = '开始下载 ' + (p.file || '');
-      } else if (p.status === 'ready') {
-        $('progressLabel').textContent = '初始化推理引擎…';
-      }
-    };
-    if (type === 'vlm') {
-      const vlmDtype = backend === 'webgpu' && dtype === 'q4f16'
-        ? { embed_tokens: 'q4', vision_encoder: 'q4', decoder_model_merged: 'q4f16' }
-        : { embed_tokens: dtype, vision_encoder: dtype, decoder_model_merged: dtype };
-      processor = await AutoProcessor.from_pretrained(modelId, { progress_callback });
-      generator = await Qwen3_5ForConditionalGeneration.from_pretrained(modelId, {
-        dtype: vlmDtype, device: backend, progress_callback
-      });
-      engineType = 'vlm';
-      $('imageBtn').disabled = false;
-    } else {
-      generator = await pipeline('text-generation', modelId, { dtype, device: backend, progress_callback });
-      engineType = 'llm';
-    }
-    loadedModelId = modelId;
-    $('welcome').style.display = 'none';
-    setStatus(`已就绪 · ${backend.toUpperCase()}`, 'ready');
-    const srcLabel = source === 'modelscope' ? '魔搭' : 'HF 镜像';
-    const dtypeLabel = type === 'vlm' && backend === 'webgpu' && dtype === 'q4f16'
-      ? 'q4 + q4f16' : dtype;
-    $('footerInfo').textContent = `${modelId} · ${srcLabel} · ${backend.toUpperCase()} / ${dtypeLabel}`;
-    $('input').disabled = false;
-    $('sendBtn').disabled = false;
-    $('unloadBtn').style.display = '';
-    $('loadBtn').textContent = '🔄 重新加载模型';
-    toast(type === 'vlm' ? `多模态模型已就绪（${backend.toUpperCase()} / ${dtypeLabel}）` : `模型已就绪（${backend.toUpperCase()} / ${dtypeLabel}），可以开始对话了`);
-  } catch (err) {
-    console.error(err);
-    setStatus('加载失败', 'error');
-    toast('加载失败：' + (err?.message || err));
-    $('progressLabel').textContent = '加载失败：' + (err?.message || '未知错误');
-    setTimeout(() => showProgress(false), 4000);
-  } finally {
-    busy = false;
-    $('loadBtn').disabled = false;
-  }
+  getWorker().postMessage({ type: 'load', ...cfg });
 }
-
-async function unloadModel() {
-  if (generator) {
-    try { await generator.dispose?.(); } catch (e) {}
-    generator = null; processor = null; loadedModelId = null;
-  }
+function unloadModel() {
+  getWorker().postMessage({ type: 'unload' });
+  loadedModelId = null;
   clearPendingImage();
   $('input').disabled = true;
   $('sendBtn').disabled = true;
   $('imageBtn').disabled = true;
   $('unloadBtn').style.display = 'none';
-  setStatus('未加载模型');
-  $('footerInfo').textContent = '请先加载模型';
-  toast('模型已卸载');
 }
 
 /* ---------- Chat ---------- */
@@ -858,10 +995,31 @@ function syncHistoryFromDom() {
     history.push({ role: m.classList.contains('user') ? 'user' : 'assistant', content: m.querySelector('.bubble').innerText });
   });
 }
+function finishGeneration(text, interrupted, isError = false) {
+  if (pendingBubble) {
+    const finalText = !text || !text.trim()
+      ? (interrupted ? '（已停止生成）' : '（未生成内容，可尝试调大最大生成长度）')
+      : text;
+    pendingBubble.innerHTML = renderMarkdown(finalText);
+    if (!isError) history.push({ role: 'assistant', content: finalText });
+  }
+  pendingBubble = null;
+  pendingCursor?.remove();
+  pendingCursor = null;
+  pendingText = '';
+  clearPendingImage();
+  busy = false;
+  $('sendBtn').classList.remove('stop');
+  $('sendBtn').textContent = '➤';
+  $('sendBtn').title = '发送';
+  $('sendBtn').disabled = !loadedModelId;
+  setStatus(isError ? '生成出错' : `已就绪 · ${effectiveBackend().toUpperCase()}`, isError ? 'error' : 'ready');
+  scrollBottom();
+}
+
 async function sendMessage(text, pushUser = true) {
-  if (!generator || busy || (!text.trim() && !pendingImage)) return;
+  if (!loadedModelId || busy || (!text.trim() && !pendingImage)) return;
   busy = true;
-  interrupted = false;
   const image = pendingImage;
   if (pushUser) {
     const { bubble: userBubble } = addMessage('user', text);
@@ -874,28 +1032,17 @@ async function sendMessage(text, pushUser = true) {
     history.push({ role: 'user', content: text });
   }
   const { bubble } = addMessage('assistant', '');
-  const cursor = document.createElement('span');
-  cursor.className = 'cursor';
-  bubble.appendChild(cursor);
+  pendingBubble = bubble;
+  pendingText = '';
+  pendingCursor = document.createElement('span');
+  pendingCursor.className = 'cursor';
+  bubble.appendChild(pendingCursor);
   $('sendBtn').disabled = false;
   $('sendBtn').classList.add('stop');
   $('sendBtn').textContent = '■';
   $('sendBtn').title = '停止生成';
   setStatus('生成中…', 'busy');
 
-  let full = '';
-  stoppingCriteria = new rt.InterruptableStoppingCriteria();
-  const tokenizer = engineType === 'vlm' ? processor.tokenizer : generator.tokenizer;
-  const streamer = new rt.TextStreamer(tokenizer, {
-    skip_prompt: true, skip_special_tokens: true,
-    callback_function: (chunk) => {
-      full += chunk;
-      cursor.remove();
-      bubble.textContent = full;
-      bubble.appendChild(cursor);
-      scrollBottom();
-    }
-  });
   const sys = $('systemPrompt').value.trim();
   let messages = [
     ...(sys ? [{ role: 'system', content: sys }] : []),
@@ -908,54 +1055,22 @@ async function sendMessage(text, pushUser = true) {
         : m
     );
   }
-  const genOpts = {
+  const payload = {
+    type: 'generate',
+    messages,
     max_new_tokens: +$('maxTokens').value,
     do_sample: +$('temperature').value > 0,
     temperature: Math.max(0.01, +$('temperature').value),
     top_p: 0.9,
-    repetition_penalty: engineType === 'vlm' ? 1.0 : 1.1,
-    streamer,
-    stopping_criteria: [stoppingCriteria]
+    repetition_penalty: effectiveType() === 'vlm' ? 1.0 : 1.1,
+    supportsThinking: supportsThinking(),
+    enableThinking: $('thinkingToggle').checked,
+    imageType: image?.type || '',
+    imageBuffer: image?.buffer || null
   };
-  try {
-    if (engineType === 'vlm') {
-      const prompt = processor.apply_chat_template(messages, { add_generation_prompt: true });
-      const inputs = image ? await processor(prompt, image.raw) : await processor(prompt);
-      const outputs = await generator.generate({ ...inputs, ...genOpts });
-      const decoded = processor.batch_decode(
-        outputs.slice(null, [inputs.input_ids.dims.at(-1), null]),
-        { skip_special_tokens: true }
-      );
-      full = decoded[0] || full;
-    } else {
-      await generator(messages, { ...genOpts, return_full_text: false });
-    }
-    if (!full.trim()) full = interrupted ? '（已停止生成）' : '（未生成内容，可尝试停止后重试或调高最大生成长度）';
-    bubble.innerHTML = renderMarkdown(full);
-    history.push({ role: 'assistant', content: full });
-    setStatus(`已就绪 · ${effectiveBackend().toUpperCase()}`, 'ready');
-  } catch (err) {
-    console.error(err);
-    if (interrupted) {
-      bubble.innerHTML = renderMarkdown((full || '（已停止生成）') + '\n\n（生成已手动中断）');
-      history.push({ role: 'assistant', content: full || '（已停止生成）' });
-      setStatus(`已就绪 · ${effectiveBackend().toUpperCase()}`, 'ready');
-    } else {
-      bubble.innerHTML = renderMarkdown('⚠️ 生成出错：' + (err?.message || err));
-      setStatus('生成出错', 'error');
-      toast('生成出错：' + (err?.message || err));
-    }
-  } finally {
-    clearPendingImage();
-    busy = false;
-    stoppingCriteria = null;
-    $('sendBtn').classList.remove('stop');
-    $('sendBtn').textContent = '➤';
-    $('sendBtn').title = '发送';
-    $('sendBtn').disabled = !generator;
-    cursor.remove();
-    scrollBottom();
-  }
+  const w = getWorker();
+  if (image?.buffer) w.postMessage(payload, [image.buffer]);
+  else w.postMessage(payload);
 }
 
 /* ---------- Events ---------- */
@@ -987,7 +1102,7 @@ function clearPendingImage() {
   $('imageInput').value = '';
 }
 $('sendBtn').onclick = () => {
-  if (busy && stoppingCriteria) { interrupted = true; stoppingCriteria.interrupt(); return; }
+  if (busy && loadedModelId) { getWorker().postMessage({ type: 'stop' }); return; }
   const text = $('input').value.trim();
   if (!text && !pendingImage) return;
   $('input').value = '';
@@ -996,18 +1111,24 @@ $('sendBtn').onclick = () => {
 };
 $('customModel').addEventListener('input', () => {
   $('customSource').value = MODELS[selectedIndex].source;
+  updateThinkingUI();
 });
+$('thinkingToggle').onchange = (e) => {
+  if (e.target.checked && +$('maxTokens').value < 1024) {
+    $('maxTokens').value = 1024;
+    $('maxTokensVal').textContent = '1024';
+  }
+};
 $('imageBtn').onclick = () => $('imageInput').click();
 $('removeImage').onclick = clearPendingImage;
 $('imageInput').onchange = async (e) => {
   const file = e.target.files?.[0];
   if (!file) return;
   try {
-    const { RawImage } = await initRuntime(effectiveSource());
+    const buffer = await file.arrayBuffer();
     const url = URL.createObjectURL(file);
-    const raw = await RawImage.read(url);
     clearPendingImage();
-    pendingImage = { raw, url };
+    pendingImage = { buffer, url, type: file.type };
     $('imageThumb').src = url;
     $('imageChip').classList.add('show');
   } catch (err) {
@@ -1026,7 +1147,7 @@ $('input').addEventListener('input', (e) => {
 $('clearBtn').onclick = () => {
   $('messages').innerHTML = '';
   history = [];
-  if (generator) $('welcome').style.display = 'none';
+  if (loadedModelId) $('welcome').style.display = 'none';
 };
 $('exportBtn').onclick = () => {
   const lines = [];
@@ -1053,6 +1174,7 @@ $('clearCacheBtn').onclick = async () => {
 /* ---------- Capability detection ---------- */
 renderModels();
 updateWelcomeBtn();
+updateThinkingUI();
 (async function detect() {
   if (navigator.gpu) {
     try {
