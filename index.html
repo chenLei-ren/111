@@ -407,10 +407,12 @@
           <div class="field">
             <label>自定义量化 dtype（可选）</label>
             <select id="customDtype">
-              <option value="auto">自动匹配后端</option>
+              <option value="auto">自动匹配后端（推荐）</option>
               <option value="q4f16">q4f16（WebGPU）</option>
-              <option value="q4">q4（WASM）</option>
-              <option value="q8">q8</option>
+              <option value="q4">q4（仅 WebGPU）</option>
+              <option value="q8">q8 / quantized（WASM 兼容）</option>
+              <option value="int8">int8</option>
+              <option value="uint8">uint8</option>
               <option value="fp16">fp16</option>
             </select>
           </div>
@@ -495,7 +497,7 @@
     <ul>
       <li>推荐使用 Chrome / Edge 113+（支持 WebGPU，推理更快）；其他浏览器会自动回退到 WASM。</li>
       <li>GitHub Pages 自带 HTTPS，满足 WebGPU 与浏览器缓存要求。</li>
-      <li>首次打开需从国内镜像（魔搭 <code>modelscope.cn</code> / <code>hf-mirror.com</code>）下载模型权重（约 118 MB–1.22 GB），下载完成后浏览器会自动缓存，之后无需重复下载。</li>
+      <li>首次打开需从国内镜像（魔搭 <code>modelscope.cn</code> / <code>hf-mirror.com</code>）下载模型权重（约 118 MB–1.58 GB）；WebGPU 自动选 q4f16，WASM 自动选 q8（兼容 CPU），下载完成后浏览器会自动缓存。</li>
     </ul>
     <h3>3. 完全离线 / 局域网本地部署（可选）</h3>
     <ol>
@@ -515,7 +517,7 @@ const MODELS = [
     id: 'onnx-community/Qwen2.5-0.5B-Instruct',
     name: 'Qwen2.5-0.5B-Instruct',
     source: 'hfmirror', type: 'llm',
-    sizeWebGPU: '483 MB', sizeWasm: '786 MB',
+    sizeWebGPU: '483 MB', sizeWasm: '512 MB',
     lang: '中文优秀', tag: '推荐',
     desc: '通义千问 0.5B，中文对话流畅，速度与质量平衡，适合大多数设备。'
   },
@@ -523,7 +525,7 @@ const MODELS = [
     id: 'onnx-community/Qwen3-0.6B-ONNX',
     name: 'Qwen3-0.6B-ONNX',
     source: 'modelscope', type: 'llm',
-    sizeWebGPU: '570 MB', sizeWasm: '919 MB',
+    sizeWebGPU: '570 MB', sizeWasm: '618 MB',
     lang: '中文优秀', tag: '魔搭',
     desc: '魔搭上的千问 3 代 0.6B ONNX，支持思考模式（&lt;think&gt; 标签可折叠查看）。'
   },
@@ -531,7 +533,7 @@ const MODELS = [
     id: 'onnx-community/Qwen3.5-0.8B-ONNX',
     name: 'Qwen3.5-0.8B-ONNX',
     source: 'modelscope', type: 'vlm',
-    sizeWebGPU: '645 MB', sizeWasm: '716 MB',
+    sizeWebGPU: '645 MB', sizeWasm: '1.29 GB',
     lang: '中文优秀 · 可看图', tag: '魔搭 · 多模态',
     desc: '魔搭上的千问 3.5 代 0.8B 多模态模型，支持文字对话与图片理解，建议使用 WebGPU。'
   },
@@ -539,7 +541,7 @@ const MODELS = [
     id: 'onnx-community/SmolLM2-135M-Instruct',
     name: 'SmolLM2-135M-Instruct',
     source: 'hfmirror', type: 'llm',
-    sizeWebGPU: '118 MB', sizeWasm: '182 MB',
+    sizeWebGPU: '118 MB', sizeWasm: '137 MB',
     lang: '英文为主', tag: '极速',
     desc: '超轻量模型，下载最快、响应迅速，适合低配设备与快速体验（中文能力有限）。'
   },
@@ -547,7 +549,7 @@ const MODELS = [
     id: 'onnx-community/Qwen2.5-1.5B-Instruct',
     name: 'Qwen2.5-1.5B-Instruct',
     source: 'hfmirror', type: 'llm',
-    sizeWebGPU: '1.22 GB', sizeWasm: '1.79 GB',
+    sizeWebGPU: '1.22 GB', sizeWasm: '1.58 GB',
     lang: '中文更强', tag: '高质量',
     desc: '更强的中文理解与生成能力，建议 WebGPU + 4GB 以上显存/内存。'
   }
@@ -625,7 +627,7 @@ function renderModels() {
   el.innerHTML = MODELS.map((m, i) => `
     <button class="model-card ${i === selectedIndex ? 'active' : ''}" data-i="${i}">
       <div class="row"><span class="name">${m.name}</span><span class="tag">${m.tag}</span></div>
-      <div class="meta">${m.source === 'modelscope' ? '魔搭 ModelScope' : 'HF 镜像'} · ${m.lang}<br>WebGPU ${m.sizeWebGPU} / WASM ${m.sizeWasm} · ${m.desc}</div>
+      <div class="meta">${m.source === 'modelscope' ? '魔搭 ModelScope' : 'HF 镜像'} · ${m.lang}<br>WebGPU ${m.sizeWebGPU} / WASM(q8) ${m.sizeWasm} · ${m.desc}</div>
     </button>`).join('');
   el.querySelectorAll('.model-card').forEach(btn => {
     btn.onclick = () => {
@@ -659,9 +661,9 @@ function effectiveType() {
 function effectiveDtype() {
   const d = $('customDtype').value;
   const backend = effectiveBackend();
-  if (d === 'q8' && effectiveType() === 'vlm') return backend === 'webgpu' ? 'q4f16' : 'q4';
   if (d !== 'auto') return d;
-  return backend === 'webgpu' ? 'q4f16' : 'q4';
+  // WASM 后端缺少 q4 的 GatherBlockQuantized 算子实现，官方默认使用 q8 (_quantized)
+  return backend === 'webgpu' ? 'q4f16' : 'q8';
 }
 function showProgress(show) {
   $('progressWrap').classList.toggle('show', show);
