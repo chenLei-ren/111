@@ -499,7 +499,7 @@
     </ul>
     <h3>3. 完全离线 / 局域网本地部署（可选）</h3>
     <ol>
-      <li>下载 <code>transformers.min.js</code>（版本 4.3.2）放到 <code>./vendor/</code> 目录；如需 WASM 后端，把同版本的 <code>ort-wasm-*.mjs</code>、<code>ort-wasm-*.wasm</code> 等文件也放在 <code>./vendor/</code>。</li>
+      <li>下载 <code>transformers.min.js</code>（版本 4.3.2）放到 <code>./vendor/</code> 目录；如需 WASM 后端，还需从 <code>onnxruntime-web@1.31.0-dev.20260914-8d85527a0/dist/</code> 下载 <code>ort-wasm-simd-threaded.asyncify.mjs</code> 与 <code>ort-wasm-simd-threaded.asyncify.wasm</code> 放到 <code>./vendor/</code>。</li>
       <li>把模型仓库文件（如魔搭 <code>onnx-community/Qwen3-0.6B-ONNX</code> 下的 <code>config.json</code>、<code>tokenizer.json</code>、<code>onnx/model_q4f16.onnx</code> 等）放到 <code>./models/onnx-community/Qwen3-0.6B-ONNX/</code>。</li>
       <li>把运行时地址改为 <code>./vendor/transformers.min.js</code>，勾选「本地离线模式」，然后用本地 HTTP 服务打开：<code>python -m http.server 8080</code> → <code>http://localhost:8080</code>。</li>
     </ol>
@@ -675,6 +675,7 @@ function showProgress(show) {
 /* ---------- Runtime & model loading ---------- */
 const DEFAULT_RUNTIME = 'https://fastly.jsdelivr.net/npm/@huggingface/transformers@4.3.2/dist/transformers.min.js';
 function configureEnv(source) {
+  const runtimeUrl = $('runtimeUrl').value.trim() || DEFAULT_RUNTIME;
   const isMS = source === 'modelscope';
   const host = ((isMS ? $('mirrorMS').value.trim() : $('mirrorHF').value.trim())
     || (isMS ? 'https://modelscope.cn' : 'https://hf-mirror.com')).replace(/\/?$/, '/');
@@ -684,11 +685,19 @@ function configureEnv(source) {
   // 魔搭使用 master 分支；HF 镜像使用 main 分支
   rt.env.remotePathTemplate = isMS ? '{model}/resolve/master/' : '{model}/resolve/{revision}/';
   if ($('localMode').checked) rt.env.localModelPath = './models/';
-  // WASM 二进制文件与运行时同域，保证国内加速 / 本地离线可用
-  const runtimeUrl = $('runtimeUrl').value.trim() || DEFAULT_RUNTIME;
-  const wasmBase = runtimeUrl.endsWith('/') ? runtimeUrl : runtimeUrl.replace(/\/[^/]*$/, '/');
+  // v4 的 WASM 二进制来自 onnxruntime-web 包，而非 transformers 包的 dist/
+  const ORT_WEB_VER = '1.31.0-dev.20260914-8d85527a0';
+  const ortDist = /^https?:\/\//.test(runtimeUrl)
+    ? `https://fastly.jsdelivr.net/npm/onnxruntime-web@${ORT_WEB_VER}/dist/`
+    : './vendor/';
   if (rt.env.backends?.onnx?.wasm) {
-    rt.env.backends.onnx.wasm.wasmPaths = /^https?:\/\//.test(runtimeUrl) ? wasmBase : './vendor/';
+    const ua = navigator.userAgent || '';
+    const oldSafari = /Safari/.test(ua) && !/Chrome|Chromium|Android|Edg/.test(ua) && !hasWebGPU;
+    const suffix = oldSafari ? '' : '.asyncify';
+    rt.env.backends.onnx.wasm.wasmPaths = {
+      mjs: ortDist + `ort-wasm-simd-threaded${suffix}.mjs`,
+      wasm: ortDist + `ort-wasm-simd-threaded${suffix}.wasm`
+    };
   }
 }
 async function initRuntime(source) {
